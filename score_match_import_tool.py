@@ -118,7 +118,9 @@ def read_first_sheet(path):
     try:
         if ext == ".xlsx":
             openpyxl = _openpyxl()
-            wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+            # 五岳导出的部分工作簿 dimension 标记为 A1，但实际数据在后续行列。
+            # read_only 模式会信任该错误维度而只读到 1 行，因此这里使用普通模式。
+            wb = openpyxl.load_workbook(path, read_only=False, data_only=True)
             try:
                 ws = wb.worksheets[0]
                 return [list(row) for row in ws.iter_rows(values_only=True)]
@@ -138,6 +140,40 @@ def read_first_sheet(path):
         )
 
 
+def read_all_sheets(path):
+    """读取工作簿全部工作表，返回 [(工作表名, 行列表)]。"""
+    if not os.path.isfile(path):
+        raise FileNotFoundError("文件不存在：{}".format(path))
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in (".xlsx", ".xls"):
+        raise ValueError("不支持的文件格式：{}".format(ext))
+    try:
+        if ext == ".xlsx":
+            openpyxl = _openpyxl()
+            wb = openpyxl.load_workbook(path, read_only=False, data_only=True)
+            try:
+                return [
+                    (ws.title, [list(row) for row in ws.iter_rows(values_only=True)])
+                    for ws in wb.worksheets
+                ]
+            finally:
+                wb.close()
+        xlrd = _xlrd()
+        wb = xlrd.open_workbook(path)
+        return [
+            (
+                ws.name,
+                [
+                    [ws.cell_value(r, c) for c in range(ws.ncols)]
+                    for r in range(ws.nrows)
+                ],
+            )
+            for ws in wb.sheets()
+        ]
+    except Exception as exc:
+        raise ValueError("读取 Excel 失败：{}".format(exc))
+
+
 def extract_class_label(text):
     """只从最后一级目录名或文件名里提取班级号，如“高一9”返回“9班”。"""
     if not text:
@@ -153,6 +189,737 @@ def extract_class_label(text):
     if m:
         return "{}班".format(int(m.group(1)))
     return None
+
+
+# ---------------------------------------------------------------------------
+# 五岳期中成绩：按“模板课程班级 → 班级 + 科目”自动生成
+# ---------------------------------------------------------------------------
+
+SUBJECT_NAMES = ("语文", "数学", "英语", "物理", "化学", "生物", "政治", "历史", "地理")
+ASSIGNED_SUBJECTS = {"化学", "生物", "政治", "地理"}
+SCORE_COLUMN_NAME = "成绩"
+
+
+def _without_spaces(value):
+    return re.sub(r"\s+", "", strip_name(value))
+
+
+def detect_subject_info(text):
+    """从“高中2026级11班化学(赋分)”等课程班级文本中识别科目及赋分属性。"""
+    value = _without_spaces(text)
+    if not value:
+        return None, False
+    for subject in sorted(SUBJECT_NAMES, key=len, reverse=True):
+        pos = value.find(subject)
+        if pos < 0:
+            continue
+        nearby = value[max(0, pos - 5):pos + len(subject) + 6]
+        assigned = "赋分" in nearby or "等级赋分" in nearby
+        return subject, assigned
+    return None, False
+
+
+def extract_class_from_text(text):
+    """提取任意文本中的“数字班”，兼容“高中2026级11班”和“11班”。"""
+    value = _without_spaces(text)
+    matches = re.findall(r"(?:^|\D)(\d{1,3})班", value)
+    if not matches:
+        return None
+    return "{}班".format(int(matches[-1]))
+
+
+def normalize_class_label(value):
+    """将“高二9班”“高一9班”等统一成“9班”，用于跨年级格式比较。"""
+    label = extract_class_from_text(value)
+    return label or strip_name(value)
+
+
+def detect_grade_label(text):
+    """识别高一/高二/高三，防止不同年级的同号班级互相串用。"""
+    value = _without_spaces(text)
+    match = re.search(r"高([一二三])", value)
+    if match:
+        return "高{}".format(match.group(1))
+    return None
+
+
+def _expand_subject_header_groups(rows, header_idx):
+    """展开五岳的两级合并表头，返回科目及其“分数”列位置。"""
+    header = [strip_name(c) for c in rows[header_idx]]
+    sub_header = []
+    if header_idx + 1 < len(rows):
+        sub_header = [strip_name(c) for c in rows[header_idx + 1]]
+    groups = []
+    col_count = max(len(header), len(sub_header))
+    c = 0
+    while c < col_count:
+        cell = header[c] if c < len(header) else ""
+        if not cell:
+            c += 1
+            continue
+        subject, assigned = detect_subject_info(cell)
+        if not subject:
+            c += 1
+            continue
+        end = c + 1
+        while end < col_count:
+            next_cell = header[end] if end < len(header) else ""
+            if next_cell:
+                break
+            end += 1
+        score_idx = None
+        for idx in range(c, end):
+            sub = sub_header[idx] if idx < len(sub_header) else ""
+            if sub == "分数":
+                score_idx = idx
+                break
+        if score_idx is None:
+            score_idx = c
+        groups.append({
+            "subject": subject,
+            "assigned": assigned,
+            "score_idx": score_idx,
+            "label": "{}（赋分）".format(subject) if assigned else subject,
+        })
+        c = end
+    return groups
+
+
+def _find_name_column(header):
+    """兼容姓名、学生姓名、考生姓名等常见表头。"""
+    accepted = ("姓名", "学生姓名", "考生姓名", "姓名（必填）", "姓名(必填)")
+    normalized = [_without_spaces(_without_required_marker(c)) for c in header]
+    for index, value in enumerate(normalized):
+        if value in accepted:
+            return index
+    for index, value in enumerate(normalized):
+        if "姓名" in value and "名单" not in value and len(value) <= 12:
+            return index
+    return None
+
+
+def _without_required_marker(value):
+    return re.sub(r"[【\[]?必填[】\]]?", "", strip_name(value))
+
+
+def _find_name_header(rows, max_scan=20):
+    for index, row in enumerate(rows[:max_scan]):
+        header = [strip_name(c) for c in row]
+        name_idx = _find_name_column(header)
+        if name_idx is not None:
+            return index, name_idx
+    return None, None
+
+
+def _expand_generic_score_groups(rows, header_idx, hint_text):
+    """兼容“姓名 + 成绩/分数/得分”这类没有两级科目表头的文件。"""
+    header = [strip_name(c) for c in rows[header_idx]]
+    sub_header = []
+    if header_idx + 1 < len(rows):
+        sub_header = [strip_name(c) for c in rows[header_idx + 1]]
+    hint, hinted_assigned = detect_subject_info(hint_text)
+    groups = []
+    for index in range(max(len(header), len(sub_header))):
+        candidates = []
+        if index < len(header):
+            candidates.append(_without_spaces(header[index]))
+        if index < len(sub_header):
+            candidates.append(_without_spaces(sub_header[index]))
+        if any(value in ("成绩", "分数", "得分") for value in candidates):
+            groups.append({
+                "subject": hint,
+                "assigned": hinted_assigned or "赋分" in hint_text,
+                "score_idx": index,
+                "label": (
+                    "{}（赋分）".format(hint) if hint and hinted_assigned
+                    else (hint or "科目成绩")
+                ),
+            })
+            break
+    return groups
+
+
+def describe_system_template(path):
+    """读取成绩导入模板中的班级、科目和赋分属性。"""
+    rows = read_first_sheet(path)
+    if not rows:
+        raise ValueError("模板内容为空：{}".format(os.path.basename(path)))
+    header_idx = detect_header_row(rows, "姓名")
+    header = [strip_name(c) for c in rows[header_idx]]
+    name_idx = find_column(header, "姓名", allow_contains=False)
+    if name_idx is None:
+        raise ValueError("模板缺少“姓名”列：{}".format(os.path.basename(path)))
+
+    course_idx = None
+    for i, value in enumerate(header):
+        clean = _without_spaces(value)
+        if "课程班级" in clean and "ID" not in clean.upper():
+            course_idx = i
+            break
+    if course_idx is None:
+        raise ValueError("模板缺少“课程班级”列：{}".format(os.path.basename(path)))
+
+    descriptors = []
+    template_names = set()
+    for row in rows[header_idx + 1:]:
+        name = strip_name(row[name_idx] if name_idx < len(row) else None)
+        if name:
+            template_names.add(name)
+        value = row[course_idx] if course_idx < len(row) else None
+        class_label = extract_class_from_text(value)
+        subject, assigned = detect_subject_info(value)
+        if class_label and subject:
+            item = (class_label, subject, assigned)
+            if item not in descriptors:
+                descriptors.append(item)
+    if not descriptors:
+        raise ValueError(
+            "无法从模板“{}”的课程班级识别班级和科目。".format(os.path.basename(path))
+        )
+    if len(descriptors) > 1:
+        labels = ["{}{}{}".format(c, s, "（赋分）" if a else "") for c, s, a in descriptors]
+        raise ValueError(
+            "模板“{}”包含多个课程班级科目（{}），请每个模板只保留一个班级科目。".format(
+                os.path.basename(path), "、".join(labels)
+            )
+        )
+    class_label, subject, assigned = descriptors[0]
+    template_context = " ".join(
+        strip_name(value)
+        for row in rows[:min(len(rows), header_idx + 6)]
+        for value in row
+        if strip_name(value)
+    )
+    return {
+        "class_label": class_label,
+        "subject": subject,
+        "assigned": assigned,
+        "name_idx": name_idx,
+        "course_idx": course_idx,
+        "template_names": template_names,
+        "grade_label": detect_grade_label(template_context),
+    }
+
+
+def _score_source_priority(path):
+    """排序候选文件，但不会因文件名陌生而排除任何 Excel。"""
+    name = os.path.basename(path)
+    if "学生成绩" in name:
+        return 0
+    if "小题分" in name:
+        return 1
+    if any(kw in name for kw in ("成绩", "得分", "总分", "分数")):
+        return 2
+    return 3
+
+
+def collect_score_source_files(items):
+    """收集所有 Excel，内容阶段再判断是否包含姓名和科目成绩。"""
+    files = []
+    for item in items:
+        if os.path.isfile(item):
+            ext = os.path.splitext(item)[1].lower()
+            if ext in (".xlsx", ".xls"):
+                files.append(item)
+            elif ext == ".zip":
+                for path, display in collect_excel_from_zip(item):
+                    files.append(path)
+            continue
+        if not os.path.isdir(item):
+            continue
+        for root, dirs, names in os.walk(item):
+            dirs.sort()
+            names.sort()
+            for name in names:
+                ext = os.path.splitext(name)[1].lower()
+                full = os.path.join(root, name)
+                if ext in (".xlsx", ".xls"):
+                    files.append(full)
+                elif ext == ".zip":
+                    try:
+                        for path, display in collect_excel_from_zip(full):
+                            files.append(path)
+                    except Exception:
+                        continue
+    files = list(dict.fromkeys(files))
+    files.sort(key=_score_source_priority)
+    return files
+
+
+def inspect_score_source(path):
+    """返回一个五岳成绩文件中的班级字段、姓名字段及科目列信息。"""
+    candidates = []
+    for sheet_name, rows in read_all_sheets(path):
+        if not rows:
+            continue
+        header_idx, name_idx = _find_name_header(rows)
+        if header_idx is None or name_idx is None:
+            continue
+        header = [strip_name(c) for c in rows[header_idx]]
+        groups = _expand_subject_header_groups(rows, header_idx)
+        hint_text = "{} {} {}".format(path, sheet_name, " ".join(header[:30]))
+        for group in _expand_generic_score_groups(rows, header_idx, hint_text):
+            if not any(
+                item["subject"] == group["subject"]
+                and item["assigned"] == group["assigned"]
+                and item["score_idx"] == group["score_idx"]
+                for item in groups
+            ):
+                groups.append(group)
+        if not groups:
+            continue
+        class_idx = None
+        for index, value in enumerate(header):
+            clean = _without_spaces(value)
+            if clean in ("班级", "班级名称", "行政班", "班别", "所在班级"):
+                class_idx = index
+                break
+        candidates.append({
+            "path": path,
+            "sheet_name": sheet_name,
+            "rows": rows,
+            "header_idx": header_idx,
+            "name_idx": name_idx,
+            "class_idx": class_idx,
+            "path_class": extract_class_from_text(path),
+            "assigned_file": "赋分" in path,
+            "groups": groups,
+            "grade_label": detect_grade_label(
+                "{} {} {}".format(
+                    path,
+                    sheet_name,
+                    " ".join(
+                        strip_name(value)
+                        for row in rows[:min(len(rows), header_idx + 6)]
+                        for value in row
+                        if strip_name(value)
+                    ),
+                )
+            ),
+        })
+    if not candidates:
+        return None
+    candidates.sort(
+        key=lambda item: (
+            len(item["groups"]),
+            item["class_idx"] is not None,
+            len(item["rows"]),
+        ),
+        reverse=True,
+    )
+    return candidates[0]
+
+
+def find_subject_source(source_items, descriptor, source_paths=None, info_cache=None):
+    """按班级、科目、原始分/赋分选择最合适的五岳成绩文件。"""
+    wanted_class = descriptor["class_label"]
+    wanted_subject = descriptor["subject"]
+    wanted_assigned = descriptor["assigned"]
+    wanted_grade = descriptor.get("grade_label")
+    candidates = []
+    info_cache = info_cache if info_cache is not None else {}
+    source_paths = source_paths if source_paths is not None else collect_score_source_files(source_items)
+    for path in source_paths:
+        path_class = extract_class_from_text(path)
+        if path_class and path_class != wanted_class:
+            continue
+        info = info_cache.get(path)
+        if info is None:
+            info = inspect_score_source(path)
+            info_cache[path] = info
+        if not info:
+            continue
+        if wanted_grade and info.get("grade_label") and info["grade_label"] != wanted_grade:
+            continue
+        for group in info["groups"]:
+            if group["subject"] not in (None, wanted_subject):
+                continue
+            if group["assigned"] != wanted_assigned:
+                continue
+            if info["path_class"] == wanted_class:
+                class_score = 300
+            elif info["class_idx"] is not None:
+                class_score = 100
+            else:
+                class_score = 0
+            if class_score == 0 and info["path_class"]:
+                continue
+            if info["assigned_file"] == wanted_assigned:
+                class_score += 20
+            if wanted_grade and info.get("grade_label") == wanted_grade:
+                class_score += 200
+            class_rows_match = False
+            if info["class_idx"] is not None:
+                for row in info["rows"][info["header_idx"] + 1:]:
+                    row_class = strip_name(
+                        row[info["class_idx"]] if info["class_idx"] < len(row) else None
+                    )
+                    if row_class and normalize_class_label(row_class) == normalize_class_label(wanted_class):
+                        class_rows_match = True
+                        break
+            if class_rows_match:
+                class_score += 60
+            if "班级报表" in path:
+                class_score += 30
+            if "学生成绩" in os.path.basename(path):
+                class_score += 80
+            elif "小题分" in os.path.basename(path):
+                class_score += 40
+            template_names = descriptor.get("template_names") or set()
+            candidate_map, _candidate_counts = build_subject_score_map(
+                info, descriptor, group
+            )
+            overlap_count = len(template_names & set(candidate_map))
+            overlap_ratio = (
+                overlap_count / float(len(template_names))
+                if template_names else 0.0
+            )
+            # 文件名已明确且班级行也匹配时无需继续扫描其余分析表。
+            if (
+                class_rows_match
+                and (not wanted_grade or info.get("grade_label") == wanted_grade)
+                and overlap_ratio >= 0.45
+                and (
+                "学生成绩" in os.path.basename(path)
+                or "小题分" in os.path.basename(path)
+                )
+            ):
+                return path, group, info
+            candidates.append((overlap_ratio, class_score, overlap_count, path, group, info))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    overlap_ratio, score, overlap_count, path, group, info = candidates[0]
+    return path, group, info
+
+
+def build_subject_score_map(source_info, descriptor, group):
+    """构建姓名到指定科目成绩的映射，并按模板班级过滤。"""
+    rows = source_info["rows"]
+    header_idx = source_info["header_idx"]
+    name_idx = source_info["name_idx"]
+    class_idx = source_info["class_idx"]
+    score_idx = group["score_idx"]
+    wanted_class = descriptor["class_label"]
+    score_map = {}
+    name_counts = {}
+    for row in rows[header_idx + 1:]:
+        if not row:
+            continue
+        name = strip_name(row[name_idx] if name_idx < len(row) else None)
+        if not name:
+            continue
+        if class_idx is not None:
+            row_class = strip_name(row[class_idx] if class_idx < len(row) else None)
+            if row_class and normalize_class_label(row_class) != normalize_class_label(wanted_class):
+                continue
+        name_counts[name] = name_counts.get(name, 0) + 1
+        if name not in score_map:
+            score_map[name] = row[score_idx] if score_idx < len(row) else None
+    return score_map, name_counts
+
+
+def _safe_filename_part(value):
+    return re.sub(r'[\\/:*?"<>|]+', "_", strip_name(value))
+
+
+def _subject_output_stem(descriptor):
+    suffix = "（赋分）" if descriptor["assigned"] else ""
+    grade_prefix = (
+        descriptor.get("grade_label") or ""
+        if descriptor.get("include_grade_in_name")
+        else ""
+    )
+    return _safe_filename_part(
+        "{}{}{}{}成绩导入".format(
+            grade_prefix, descriptor["class_label"], descriptor["subject"], suffix
+        )
+    )
+
+
+def subject_score_variants(descriptor):
+    """赋分类科目同时生成原始分和赋分两份；其他科目只生成原始分一份。"""
+    if descriptor["subject"] in ASSIGNED_SUBJECTS or descriptor["assigned"]:
+        return (False, True)
+    return (False,)
+
+
+def subject_match_batch(source_items, system_paths, output_dir, log_callback=None):
+    """只生成每个模板对应的科目；赋分类科目同时生成原始分和赋分版本。"""
+    def log(message):
+        if log_callback:
+            log_callback(message)
+
+    os.makedirs(output_dir, exist_ok=True)
+    results = []
+    failures = []
+    warnings = []
+    seen = set()
+    total = len(system_paths)
+    source_paths = collect_score_source_files(source_items)
+    if not source_paths:
+        raise ValueError(
+            "没有找到五岳学生成绩表，请拖入“11月期中练习成绩”文件夹。"
+        )
+    source_info_cache = {}
+    log("共发现 {} 份成绩导入模板，只生成模板中课程班级对应的科目。".format(total))
+    log("赋分类科目将同时生成“原始成绩”和“赋分成绩”两份导入文件。")
+
+    parsed_templates = []
+    grades_by_subject_class = {}
+    for index, system_path in enumerate(system_paths, start=1):
+        try:
+            base_descriptor = describe_system_template(system_path)
+            parsed_templates.append((index, system_path, base_descriptor, None))
+            key = (
+                base_descriptor["class_label"],
+                base_descriptor["subject"],
+            )
+            grade_label = base_descriptor.get("grade_label")
+            if grade_label:
+                grades_by_subject_class.setdefault(key, set()).add(grade_label)
+        except Exception as exc:
+            parsed_templates.append((index, system_path, None, str(exc)))
+
+    mixed_grade_keys = set(
+        key for key, grades in grades_by_subject_class.items()
+        if len(grades) > 1
+    )
+    for index, system_path, base_descriptor, parse_error in parsed_templates:
+        if parse_error:
+            failures.append((system_path, parse_error))
+            log("失败：{}（{}）".format(os.path.basename(system_path), parse_error))
+            continue
+        try:
+            key = (
+                base_descriptor["class_label"],
+                base_descriptor["subject"],
+            )
+            for assigned in subject_score_variants(base_descriptor):
+                descriptor = dict(base_descriptor)
+                descriptor["assigned"] = assigned
+                descriptor["include_grade_in_name"] = key in mixed_grade_keys
+                display_class = "{}{}".format(
+                    descriptor.get("grade_label") or "",
+                    descriptor["class_label"],
+                )
+                label = "{}{}{}".format(
+                    display_class,
+                    descriptor["subject"],
+                    "（赋分）" if descriptor["assigned"] else "（原始分）",
+                )
+                seen_key = (
+                    descriptor.get("grade_label"),
+                    descriptor["class_label"],
+                    descriptor["subject"],
+                    descriptor["assigned"],
+                )
+                if seen_key in seen:
+                    raise ValueError("存在重复的{}{}模板，已跳过。".format(
+                        descriptor["class_label"],
+                        descriptor["subject"] + ("（赋分）" if descriptor["assigned"] else ""),
+                    ))
+                seen.add(seen_key)
+                log("正在处理 {}/{}：{}（{}）".format(
+                    index, total, os.path.basename(system_path), label
+                ))
+                found = find_subject_source(
+                    source_items,
+                    descriptor,
+                    source_paths=source_paths,
+                    info_cache=source_info_cache,
+                )
+                if not found:
+                    raise ValueError(
+                        "未在原始成绩中找到{}的{}分{}。".format(
+                            descriptor["class_label"],
+                            descriptor["subject"],
+                            "（赋分）" if descriptor["assigned"] else "（原始分）",
+                        )
+                    )
+                source_path, group, source_info = found
+                score_map, name_counts = build_subject_score_map(
+                    source_info, descriptor, group
+                )
+                template_names = descriptor.get("template_names") or set()
+                overlap_count = len(template_names & set(score_map))
+                overlap_ratio = (
+                    overlap_count / float(len(template_names))
+                    if template_names else 0.0
+                )
+                if not score_map or overlap_count == 0 or overlap_ratio < 0.45:
+                    raise ValueError(
+                        "模板“{}”识别为{}{}，但成绩文件中没有对应的本年级学生"
+                        "（不是对应班级，学生重合 {} / {}）。已跳过，不会生成全部缺考文件。".format(
+                            os.path.basename(system_path),
+                            display_class,
+                            descriptor["subject"]
+                            + ("（赋分）" if descriptor["assigned"] else ""),
+                            overlap_count,
+                            len(template_names),
+                        )
+                    )
+                for name, count in name_counts.items():
+                    if count > 1:
+                        warning = "{}成绩中姓名“{}”出现 {} 次，仅使用首次成绩。".format(
+                            label, name, count
+                        )
+                        warnings.append(warning)
+                        log("警告：" + warning)
+                output_stem = _subject_output_stem(descriptor)
+                output_path, matched, absent, missing, extra_warnings = match_and_export(
+                    source_path,
+                    system_path,
+                    "姓名",
+                    SCORE_COLUMN_NAME,
+                    "备注",
+                    output_dir,
+                    output_stem=output_stem,
+                    score_map_override=score_map,
+                )
+                warnings.extend(extra_warnings)
+                log("完成：{}（匹配 {} 人，缺考/未匹配 {} 人）".format(
+                    os.path.basename(output_path), matched, absent + missing
+                ))
+                results.append(output_path)
+        except Exception as exc:
+            failures.append((system_path, str(exc)))
+            log("失败：{}（{}）".format(os.path.basename(system_path), exc))
+
+    log("对应科目生成结束：成功 {} 份，失败 {} 份。".format(
+        len(results), len(failures)
+    ))
+    _cleanup_temp_dirs()
+    return {
+        "total": total,
+        "ok": len(results),
+        "fail": len(failures),
+        "results": results,
+        "failures": failures,
+        "warnings": warnings,
+    }
+
+
+def export_other_subjects(source_items, system_paths, output_dir, log_callback=None):
+    """导出模板未覆盖的其余科目，供查看或以后使用，不伪造上传课程班级。"""
+    def log(message):
+        if log_callback:
+            log_callback(message)
+
+    os.makedirs(output_dir, exist_ok=True)
+    covered = set()
+    for system_path in system_paths:
+        try:
+            descriptor = describe_system_template(system_path)
+            for assigned in subject_score_variants(descriptor):
+                covered.add((
+                    descriptor["class_label"],
+                    descriptor["subject"],
+                    assigned,
+                ))
+        except Exception:
+            continue
+
+    by_class = {}
+    for path in collect_score_source_files(source_items):
+        info = inspect_score_source(path)
+        if not info:
+            continue
+        class_label = info["path_class"]
+        if not class_label:
+            continue
+        slot = "assigned" if "赋分" in path else "raw"
+        current = by_class.setdefault(class_label, {})
+        rank = (
+            1 if "班级报表" in path else 0,
+            1 if info["path_class"] in os.path.basename(path) else 0,
+            len(info["groups"]),
+        )
+        if slot not in current or rank > current[slot][0]:
+            current[slot] = (rank, info)
+
+    if not by_class:
+        raise ValueError(
+            "没有找到可按班级导出的五岳学生成绩表，请拖入“11月期中练习成绩”文件夹。"
+        )
+
+    openpyxl = _openpyxl()
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    exported_sheets = 0
+    for class_label in sorted(
+        by_class,
+        key=lambda value: int(re.search(r"\d+", value).group()),
+    ):
+        raw_info = by_class[class_label].get("raw", (None, None))[1]
+        assigned_info = by_class[class_label].get("assigned", (None, None))[1]
+        group_sources = []
+        seen_groups = set()
+        if raw_info:
+            for group in raw_info["groups"]:
+                key = (group["subject"], group["assigned"], group["label"])
+                if key not in seen_groups:
+                    group_sources.append((group, raw_info))
+                    seen_groups.add(key)
+        if assigned_info:
+            for group in assigned_info["groups"]:
+                if raw_info and not group["assigned"]:
+                    continue
+                key = (group["subject"], group["assigned"], group["label"])
+                if key not in seen_groups:
+                    group_sources.append((group, assigned_info))
+                    seen_groups.add(key)
+        group_sources = [
+            item for item in group_sources
+            if (class_label, item[0]["subject"], item[0]["assigned"]) not in covered
+        ]
+        groups = [group for group, _info in group_sources]
+        if not groups:
+            continue
+        ws = wb.create_sheet(title=class_label)
+        ws.append(["姓名"] + [group["label"] + "分数" for group in groups])
+        names = []
+        values_by_info = {}
+        for info in (raw_info, assigned_info):
+            if not info or id(info) in values_by_info:
+                continue
+            mapping = {}
+            for row in info["rows"][info["header_idx"] + 1:]:
+                if not row:
+                    continue
+                name = strip_name(row[info["name_idx"]] if info["name_idx"] < len(row) else None)
+                if not name:
+                    continue
+                if info["class_idx"] is not None:
+                    row_class = strip_name(
+                        row[info["class_idx"]] if info["class_idx"] < len(row) else None
+                    )
+                    if row_class and normalize_class_label(row_class) != normalize_class_label(class_label):
+                        continue
+                mapping[name] = row
+                if name not in names:
+                    names.append(name)
+            values_by_info[id(info)] = mapping
+        for name in names:
+            values = []
+            for group, info in group_sources:
+                row = values_by_info.get(id(info), {}).get(name)
+                idx = group["score_idx"]
+                values.append(row[idx] if row is not None and idx < len(row) else None)
+            ws.append([name] + values)
+        ws.freeze_panes = "A2"
+        ws.column_dimensions["A"].width = 14
+        exported_sheets += 1
+        log("已准备其余科目：{}（{} 个科目列）".format(class_label, len(groups)))
+
+    if exported_sheets == 0:
+        raise ValueError("没有发现模板之外的科目成绩。")
+
+    output_path = os.path.join(output_dir, "其余科目成绩表.xlsx")
+    wb.save(output_path)
+    log("其余科目成绩表已导出：{}".format(os.path.basename(output_path)))
+    _cleanup_temp_dirs()
+    return output_path, exported_sheets
 
 
 def extract_class_from_table_name(path):
@@ -647,12 +1414,26 @@ def _fill_xls_fallback_xlsx(system_path, name_column, score_column, remark_colum
     return matched, absent, missing, overwritten, extra_warnings, new_path
 
 
-def match_and_export(original_path, system_path, name_column, score_column, remark_column, output_dir, extra_suffix="", output_stem=None):
+def match_and_export(
+    original_path,
+    system_path,
+    name_column,
+    score_column,
+    remark_column,
+    output_dir,
+    extra_suffix="",
+    output_stem=None,
+    score_map_override=None,
+):
     """单份匹配并导出。返回 (output_path, matched, absent, missing, warnings)。"""
     original_rows = read_first_sheet(original_path)
-    score_map, original_name_counts, _ = build_score_map(
-        original_rows, name_column, score_column, "原始成绩表"
-    )
+    if score_map_override is None:
+        score_map, original_name_counts, _ = build_score_map(
+            original_rows, name_column, score_column, "原始成绩表"
+        )
+    else:
+        score_map = dict(score_map_override)
+        original_name_counts = {}
 
     warnings = []
     for name, count in original_name_counts.items():
@@ -1019,16 +1800,13 @@ def match_batch(original_paths, system_paths, name_column, score_column, remark_
 class GradeMatchApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("成绩智能匹配导入工具 · 开发者 tjy")
-        self.root.geometry("820x620")
-        self.root.minsize(720, 540)
+        self.root.title("小兔子成绩匹配导入工具 9.3")
+        self.root.geometry("900x680")
+        self.root.minsize(780, 580)
 
         self._icon_image = None
         self._set_icon()
 
-        self.name_column = tk.StringVar(value="姓名")
-        self.score_column = tk.StringVar(value="成绩")
-        self.remark_column = tk.StringVar(value="备注")
         self.output_dir = tk.StringVar()
 
         self.message_queue = queue.Queue()
@@ -1065,15 +1843,15 @@ class GradeMatchApp:
         pick_frame.columnconfigure(0, weight=1)
         pick_frame.columnconfigure(1, weight=1)
 
-        left = ttk.LabelFrame(pick_frame, text="原始成绩表（可多选）")
+        left = ttk.LabelFrame(pick_frame, text="五岳成绩文件 / 文件夹（可直接拖入）")
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
-        right = ttk.LabelFrame(pick_frame, text="系统表格（可多选）")
+        right = ttk.LabelFrame(pick_frame, text="成绩导入模板（可直接拖入）")
         right.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
 
-        ttk.Label(left, text="支持拖拽 Excel / zip / 文件夹到下方列表框", foreground="#888", font=("Segoe UI", 8)).pack(
+        ttk.Label(left, text="拖入成绩文件夹或 zip 即可，自动扫描包内全部 Excel 和全部工作表", foreground="#888", font=("Segoe UI", 8)).pack(
             anchor="w", padx=8, pady=(4, 0)
         )
-        ttk.Label(right, text="支持拖拽 Excel / zip / 文件夹到下方列表框", foreground="#888", font=("Segoe UI", 8)).pack(
+        ttk.Label(right, text="拖入系统下载的“成绩导入”Excel，支持多选", foreground="#888", font=("Segoe UI", 8)).pack(
             anchor="w", padx=8, pady=(4, 0)
         )
 
@@ -1082,50 +1860,36 @@ class GradeMatchApp:
         self.system_list = tk.Listbox(right, selectmode="extended", height=8)
         self.system_list.pack(fill="both", expand=True, padx=8, pady=(8, 4))
 
-        ttk.Button(left, text="添加原始表/压缩包", command=self.add_original_files).pack(
+        ttk.Button(left, text="添加成绩文件/压缩包", command=self.add_original_files).pack(
             fill="x", padx=8, pady=3
         )
-        ttk.Button(left, text="添加原始文件夹", command=self.add_original_folder).pack(
+        ttk.Button(left, text="添加成绩文件夹", command=self.add_original_folder).pack(
             fill="x", padx=8, pady=3
         )
         ttk.Button(left, text="移除选中/清空", command=lambda: self.remove_selected(self.original_list)).pack(
             fill="x", padx=8, pady=3
         )
-        ttk.Button(right, text="添加系统表/压缩包", command=self.add_system_files).pack(
+        ttk.Button(right, text="添加成绩导入模板", command=self.add_system_files).pack(
             fill="x", padx=8, pady=3
         )
-        ttk.Button(right, text="添加系统文件夹", command=self.add_system_folder).pack(
+        ttk.Button(right, text="添加模板文件夹", command=self.add_system_folder).pack(
             fill="x", padx=8, pady=3
         )
         ttk.Button(right, text="移除选中/清空", command=lambda: self.remove_selected(self.system_list)).pack(
             fill="x", padx=8, pady=3
         )
 
-        self.auto_pair = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            main,
-            text="自动按文件内学生名单配对（文件名不需要一致）",
-            variable=self.auto_pair,
-        ).pack(anchor="w", pady=(0, 4))
-
-        hint = ("关闭“自动配对”后：1 份原始表匹配多份系统表；多份原始表匹配 1 份系统表；"
-                "数量相同按顺序配对；数量都大于 1 且不同则两两组合。")
-        ttk.Label(main, text=hint, foreground="#666").pack(anchor="w", pady=(0, 8))
-
-        column_frame = ttk.LabelFrame(main, text="列名配置（默认姓名 / 成绩 / 备注，可按实际表头修改）")
-        column_frame.pack(fill="x", pady=(0, 10))
-        ttk.Label(column_frame, text="姓名列名：").grid(row=0, column=0, sticky="w", padx=10, pady=8)
-        ttk.Entry(column_frame, textvariable=self.name_column, width=18).grid(
-            row=0, column=1, sticky="w", padx=4, pady=8
-        )
-        ttk.Label(column_frame, text="成绩列名：").grid(row=0, column=2, sticky="w", padx=10, pady=8)
-        ttk.Entry(column_frame, textvariable=self.score_column, width=18).grid(
-            row=0, column=3, sticky="w", padx=4, pady=8
-        )
-        ttk.Label(column_frame, text="备注列名：").grid(row=1, column=0, sticky="w", padx=10, pady=8)
-        ttk.Entry(column_frame, textvariable=self.remark_column, width=18).grid(
-            row=1, column=1, sticky="w", padx=4, pady=8
-        )
+        rule_frame = ttk.LabelFrame(main, text="自动识别规则")
+        rule_frame.pack(fill="x", pady=(0, 10))
+        ttk.Label(
+            rule_frame,
+            text=("从模板“课程班级”自动识别班级和科目，例如“11班物理上”只生成 11 班物理。"
+                  "化学、生物、政治、地理会分别生成原始成绩和赋分成绩两份；"
+                  "模板之外的科目不会自动生成，可点“按需导出其余科目”查看。"),
+            foreground="#555",
+            wraplength=820,
+            justify="left",
+        ).pack(anchor="w", padx=10, pady=8)
 
         output_frame = ttk.Frame(main)
         output_frame.pack(fill="x", pady=(0, 10))
@@ -1136,8 +1900,14 @@ class GradeMatchApp:
 
         action_frame = ttk.Frame(main)
         action_frame.pack(fill="x", pady=(0, 10))
-        self.start_button = ttk.Button(action_frame, text="开始匹配", command=self.start_match)
+        self.start_button = ttk.Button(
+            action_frame, text="生成模板对应科目", command=self.start_match
+        )
         self.start_button.pack(side="left", padx=(0, 10))
+        self.other_button = ttk.Button(
+            action_frame, text="按需导出其余科目", command=self.export_others
+        )
+        self.other_button.pack(side="left", padx=(0, 10))
         self.status_label = ttk.Label(action_frame, text="就绪")
         self.status_label.pack(side="left", padx=10)
 
@@ -1149,7 +1919,7 @@ class GradeMatchApp:
         )
         self.log_text.pack(fill="both", expand=True, padx=10, pady=10)
 
-        ttk.Label(main, text="开发者：tjy", foreground="#888").pack(
+        ttk.Label(main, text="原作者：tjy  ·  9.3 多年级/多压缩包兼容版", foreground="#888").pack(
             side="bottom", anchor="e", pady=(4, 2)
         )
         self._setup_dnd()
@@ -1235,14 +2005,7 @@ class GradeMatchApp:
         self.log_text.configure(state="disabled")
 
     def start_match(self):
-        name_column = self.name_column.get().strip()
-        score_column = self.score_column.get().strip()
-        remark_column = self.remark_column.get().strip() or "备注"
         output_dir = self.output_dir.get().strip()
-
-        if not name_column or not score_column:
-            messagebox.showwarning("提示", "请填写姓名列名和成绩列名。")
-            return
         if not output_dir:
             output_dir = os.path.join(get_application_dir(), "输出结果")
 
@@ -1253,63 +2016,91 @@ class GradeMatchApp:
         original_items = list(self.original_list.get(0, "end"))
         system_items = list(self.system_list.get(0, "end"))
         if not original_items or not system_items:
-            messagebox.showwarning("提示", "请先添加原始成绩表和系统表格。")
+            messagebox.showwarning("提示", "请先添加五岳成绩文件和成绩导入模板。")
             return
 
         self.running = True
         self.start_button.configure(state="disabled")
-        self.status_label.configure(text="正在匹配…")
-        auto_pair = bool(self.auto_pair.get())
-        self._log("开始执行批量匹配任务（{}）。".format("自动按学生名单配对" if auto_pair else "按数量规则配对"))
+        self.other_button.configure(state="disabled")
+        self.status_label.configure(text="正在识别班级和科目…")
+        self._log("开始按模板课程班级生成对应科目成绩。")
 
         worker = threading.Thread(
-            target=self._worker,
-            args=(original_items, system_items, name_column, score_column, remark_column, output_dir, auto_pair),
+            target=self._subject_worker,
+            args=(original_items, system_items, output_dir),
             daemon=True,
         )
         worker.start()
         self.root.after(100, self._poll_queue)
 
-    def _worker(self, original_items, system_items, name_column, score_column, remark_column, output_dir, auto_pair):
+    def export_others(self):
+        if self.running:
+            messagebox.showinfo("提示", "任务正在运行中，请稍候。")
+            return
+        original_items = list(self.original_list.get(0, "end"))
+        system_items = list(self.system_list.get(0, "end"))
+        if not original_items:
+            messagebox.showwarning("提示", "请先添加五岳成绩文件或文件夹。")
+            return
+        output_dir = self.output_dir.get().strip()
+        if not output_dir:
+            output_dir = os.path.join(get_application_dir(), "输出结果")
+        self.running = True
+        self.start_button.configure(state="disabled")
+        self.other_button.configure(state="disabled")
+        self.status_label.configure(text="正在整理其余科目…")
+        self._log("开始导出模板之外的其余科目成绩表。")
+        worker = threading.Thread(
+            target=self._other_worker,
+            args=(original_items, system_items, output_dir),
+            daemon=True,
+        )
+        worker.start()
+        self.root.after(100, self._poll_queue)
+
+    def _collect_system_paths(self, system_items):
+        system_paths = []
+        for item in system_items:
+            try:
+                expanded = expand_system_item(item)
+                for path, _label in expanded:
+                    if path not in system_paths:
+                        system_paths.append(path)
+                        self.message_queue.put(("log", "模板：{}".format(os.path.basename(path))))
+            except Exception as exc:
+                self.message_queue.put(("log", "模板项 {} 解析失败：{}".format(item, exc)))
+        if not system_paths:
+            raise ValueError("没有找到可用的成绩导入模板。")
+        return system_paths
+
+    def _subject_worker(self, original_items, system_items, output_dir):
         try:
             _ZIP_FILENAME_WARNINGS.clear()
-            self.message_queue.put(("log", "正在解析原始文件/压缩包…"))
-            original_paths = []
-            orig_labels = {}
-            for item in original_items:
-                expanded = expand_original_item(item, name_column, score_column)
-                if len(expanded) > 1:
-                    self.message_queue.put(("log", "原始项 {} 展开为 {} 个原始表".format(item, len(expanded))))
-                    for p, lb in expanded:
-                        self.message_queue.put(("log", "  {}".format(os.path.basename(p))))
-                for p, lb in expanded:
-                    original_paths.append(p)
-                    orig_labels[p] = lb
-                    if len(expanded) == 1:
-                        self.message_queue.put(("log", "原始项 {} 解析为 {}".format(item, p)))
-
-            self.message_queue.put(("log", "正在解析系统表格…"))
-            system_paths = []
-            for item in system_items:
-                try:
-                    expanded = expand_system_item(item)
-                    if len(expanded) > 1:
-                        self.message_queue.put(("log", "系统项 {} 展开为 {} 个系统表".format(item, len(expanded))))
-                        for p, d in expanded:
-                            self.message_queue.put(("log", "  {}".format(os.path.basename(p))))
-                    for p, d in expanded:
-                        system_paths.append(p)
-                except Exception as exc:
-                    self.message_queue.put(("log", "系统项 {} 解析失败：{}".format(item, exc)))
-
-            self.message_queue.put(("log", "文件解析完成，开始匹配…"))
-            summary = match_batch(
-                original_paths, system_paths, name_column, score_column, remark_column, output_dir,
-                log_callback=lambda m: self.message_queue.put(("log", m)),
-                auto_pair=auto_pair,
-                orig_labels=orig_labels,
+            self.message_queue.put(("log", "正在扫描五岳学生成绩表…"))
+            system_paths = self._collect_system_paths(system_items)
+            summary = subject_match_batch(
+                original_items,
+                system_paths,
+                output_dir,
+                log_callback=lambda message: self.message_queue.put(("log", message)),
             )
             self.message_queue.put(("batch_done", summary))
+        except Exception as exc:
+            detail = traceback.format_exc()
+            self.message_queue.put(("error", str(exc), detail))
+        finally:
+            _cleanup_temp_dirs()
+
+    def _other_worker(self, original_items, system_items, output_dir):
+        try:
+            system_paths = self._collect_system_paths(system_items) if system_items else []
+            output_path, sheet_count = export_other_subjects(
+                original_items,
+                system_paths,
+                output_dir,
+                log_callback=lambda message: self.message_queue.put(("log", message)),
+            )
+            self.message_queue.put(("other_done", output_path, sheet_count))
         except Exception as exc:
             detail = traceback.format_exc()
             self.message_queue.put(("error", str(exc), detail))
@@ -1339,55 +2130,43 @@ class GradeMatchApp:
 
                 elif kind == "batch_done":
                     summary = message[1]
-                    self.status_label.configure(text="批量导出完成")
-                    skipped = summary.get("unmatched", []) or []
-                    if skipped:
-                        shown = [os.path.basename(x) for x in skipped]
-                        detail = "以下系统表格没有找到对应的原始成绩表，已跳过：\n\n"
-                        if len(shown) > 5:
-                            detail += "\n".join(shown[:5])
-                            detail += "\n… 共 {} 个系统表未匹配".format(len(shown))
-                        else:
-                            detail += "\n".join(shown)
-                        detail += "\n\n请补充缺少的原始成绩表后重新生成。"
-                        messagebox.showwarning("有系统表格未匹配", detail)
+                    self.status_label.configure(text="对应科目生成完成")
+                    failures = summary.get("failures", []) or []
+                    if failures:
+                        detail = "以下模板未生成：\n\n"
+                        detail += "\n".join(
+                            "{}：{}".format(os.path.basename(path), reason)
+                            for path, reason in failures[:8]
+                        )
+                        if len(failures) > 8:
+                            detail += "\n… 共 {} 份失败".format(len(failures))
+                        messagebox.showwarning("部分模板未生成", detail)
 
-                    ambiguous = summary.get("ambiguous", []) or []
-                    if ambiguous:
-                        detail = "有系统表存在多份原始表可匹配，已选择重叠度最高的一份。\n\n多出的原始表：\n"
-                        detail += "\n".join(os.path.basename(x) for x in ambiguous)
-                        messagebox.showwarning("多份原始表可匹配", detail)
-
-                    cancelled = False
                     warning_list = summary.get("warnings", []) or []
                     if warning_list:
-                        shown = warning_list[:5]
-                        warning_text = "发现 {} 条警告，是否仍要保留已导出的结果？\n\n".format(len(warning_list))
-                        warning_text += "\n".join(shown)
-                        if len(warning_list) > 5:
-                            warning_text += "\n... 共 {} 条警告".format(len(warning_list))
-                        keep = messagebox.askyesno("导出前确认", warning_text)
-                        if keep:
-                            self._log("用户确认保留。")
-                        else:
-                            for p in summary.get("standard_results", []):
-                                try:
-                                    os.remove(p)
-                                except Exception:
-                                    pass
-                            for p in summary.get("results", []):
-                                try:
-                                    os.remove(p)
-                                except Exception:
-                                    pass
-                            cancelled = True
-                            self._log("用户取消，已删除结果。")
-
-                    result_desc = "已生成 {} 份（用户取消后已删除）".format(summary["ok"]) if cancelled else "成功 {} 份".format(summary["ok"])
+                        shown = warning_list[:4]
+                        self._log("共 {} 条重名警告；已继续生成。".format(len(warning_list)))
+                        for warning in shown:
+                            self._log("警告：" + warning)
                     messagebox.showinfo(
-                        "批量完成",
-                        "批量处理结束。\n{}，失败 {} 份，跳过 {} 份。".format(
-                            result_desc, summary["fail"], len(skipped)
+                        "生成完成",
+                        "已生成 {} 份模板对应科目的成绩导入，失败 {} 份。\n\n{}".format(
+                            summary["ok"],
+                            summary["fail"],
+                            "\n".join(os.path.basename(path) for path in summary["results"]),
+                        ).strip(),
+                    )
+                    self._finish()
+                    return
+
+                elif kind == "other_done":
+                    _, output_path, sheet_count = message
+                    self.status_label.configure(text="其余科目导出完成")
+                    messagebox.showinfo(
+                        "导出完成",
+                        "其余科目成绩表已导出：\n{}\n\n共 {} 个班级工作表。\n"
+                        "此文件用于查看，不包含平台课程班级ID，请勿直接上传。".format(
+                            output_path, sheet_count
                         ),
                     )
                     self._finish()
@@ -1410,6 +2189,7 @@ class GradeMatchApp:
     def _finish(self):
         self.running = False
         self.start_button.configure(state="normal")
+        self.other_button.configure(state="normal")
         self.status_label.configure(text="就绪")
 
 

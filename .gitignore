@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.exe
+!本地其他文件/*.exe
 *.dll
 *.manifest
 *.spec
